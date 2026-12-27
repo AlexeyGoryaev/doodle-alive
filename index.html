@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Doodle Alive</title>
+<style>
+  body { margin:0; font-family:system-ui,sans-serif; background:#101828; color:#fff; text-align:center; }
+  h1 { margin:14px 0 4px; }
+  #world { width:min(96vw,1000px); border-radius:14px; display:block; margin:10px auto; cursor:pointer; }
+  #pad { width:280px; height:280px; background:#000; border:2px solid #667; border-radius:12px; touch-action:none; cursor:crosshair; }
+  #guess { font-size:22px; font-weight:bold; min-height:30px; margin:6px; }
+  button, select { font-size:16px; padding:8px 14px; margin:4px; border-radius:8px; border:0; }
+  #go { background:#22c55e; color:#052e16; font-weight:bold; }
+  small { display:block; margin:12px; color:#aab; }
+  a { color:#8cf; }
+</style>
+</head>
+<body>
+<h1>Doodle Alive</h1>
+<div>Draw a vehicle. The AI names it, then it comes to life.</div>
+<canvas id="world" width="1000" height="420"></canvas>
+<canvas id="pad" width="280" height="280"></canvas>
+<div id="guess"></div>
+<div>
+  <select id="kind" aria-label="Vehicle type"></select>
+  <button id="go">Bring it to life!</button>
+  <button id="clear">Clear drawing</button>
+  <button id="undo">Remove last</button>
+  <button id="restart">Restart world</button>
+</div>
+<small>Tap a moving vehicle to turn it around.<br>
+Trained on <a href="https://github.com/googlecreativelab/quickdraw-dataset">Quick, Draw!</a> doodles by Google (CC BY 4.0).</small>
+<script src="model.js" onerror="window.MODEL=null"></script>
+<script>
+const NAMES = ["airplane","bicycle","bus","car","helicopter","motorbike","sailboat","train","truck"];
+const pad = document.getElementById("pad"), pen = pad.getContext("2d");
+const world = document.getElementById("world"), sky = world.getContext("2d");
+const guessBox = document.getElementById("guess"), kind = document.getElementById("kind");
+(window.MODEL ? MODEL.classes : NAMES).forEach(n => kind.add(new Option(n, n)));
+
+// ---- the neural network, run directly in the browser ----
+function unpack(text) {
+  return new Float32Array(Uint8Array.from(atob(text), c => c.charCodeAt(0)).buffer);
+}
+const layers = window.MODEL && MODEL.layers.map(l => ({...l, w: unpack(l.w), b: unpack(l.b)}));
+if (!layers) guessBox.textContent = "No model.js yet: pick the vehicle type yourself.";
+
+function bounds() {
+  const a = pen.getImageData(0, 0, 280, 280).data;
+  let x0 = 280, y0 = 280, x1 = -1, y1 = -1;
+  for (let y = 0; y < 280; y++) for (let x = 0; x < 280; x++)
+    if (a[(y * 280 + x) * 4 + 3] > 127) {
+      x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y);
+    }
+  return x1 < 0 ? null : {a, x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1};
+}
+// same preparation as normalise() in the Python training code
+function features(box) {
+  const out = new Float32Array(784), scale = 240 / Math.max(box.w, box.h);
+  const nw = Math.max(1, Math.round(box.w * scale)), nh = Math.max(1, Math.round(box.h * scale));
+  const left = Math.floor((280 - nw) / 2), top = Math.floor((280 - nh) / 2);
+  for (let y = 0; y < nh; y++) for (let x = 0; x < nw; x++) {
+    const sx = box.x + Math.floor(x * box.w / nw), sy = box.y + Math.floor(y * box.h / nh);
+    if (box.a[(sy * 280 + sx) * 4 + 3] > 127)
+      out[Math.floor((y + top) / 10) * 28 + Math.floor((x + left) / 10)] += 0.01;
+  }
+  return out;
+}
+function predict(input) {
+  let v = input;
+  layers.forEach((l, n) => {
+    const out = Float32Array.from(l.b);
+    for (let i = 0; i < l.inputs; i++) if (v[i])
+      for (let j = 0; j < l.outputs; j++) out[j] += v[i] * l.w[i * l.outputs + j];
+    v = n < layers.length - 1 ? out.map(x => Math.max(0, x)) : out;
+  });
+  const max = Math.max(...v), e = Array.from(v, x => Math.exp(x - max)), sum = e.reduce((a, b) => a + b);
+  return e.map(x => x / sum);
+}
+function guess() {
+  const box = bounds();
+  if (!box || !layers) return;
+  const p = predict(features(box));
+  const order = p.map((_, i) => i).sort((a, b) => p[b] - p[a]);
+  kind.value = MODEL.classes[order[0]];
+  guessBox.textContent = order.slice(0, 3).map(i => MODEL.classes[i] + " " + Math.round(p[i] * 100) + "%").join("  ·  ");
+}
+
+// ---- drawing ----
+let last = null, lastGuess = 0;
+function point(e) {
+  const r = pad.getBoundingClientRect();
+  return [(e.clientX - r.left) * 280 / r.width, (e.clientY - r.top) * 280 / r.height];
+}
+function line(a, b) {
+  pen.strokeStyle = "#fff"; pen.lineWidth = 14; pen.lineCap = pen.lineJoin = "round";
+  pen.beginPath(); pen.moveTo(...a); pen.lineTo(b[0] + 0.1, b[1]); pen.stroke();
+}
+pad.onpointerdown = e => { pad.setPointerCapture(e.pointerId); last = point(e); line(last, last); };
+pad.onpointermove = e => {
+  if (!last) return;
+  const p = point(e); line(last, p); last = p;
+  if (performance.now() - lastGuess > 250) { lastGuess = performance.now(); guess(); }
+};
+pad.onpointerup = pad.onpointercancel = () => { last = null; guess(); };
+function clearPad() { pen.clearRect(0, 0, 280, 280); guessBox.textContent = ""; }
+document.getElementById("clear").onclick = clearPad;
+
+// ---- the living world ----
+const things = [], COLOURS = ["#ff4d6d","#ffb703","#7b2cbf","#0a9396","#e85d04","#1d3557"];
+document.getElementById("go").onclick = () => {
+  const box = bounds();
+  if (!box) { guessBox.textContent = "Draw something first!"; return; }
+  const scale = 130 / Math.max(box.w, box.h);
+  const sprite = document.createElement("canvas");
+  sprite.width = Math.ceil(box.w * scale); sprite.height = Math.ceil(box.h * scale);
+  const s = sprite.getContext("2d");
+  s.drawImage(pad, box.x, box.y, box.w, box.h, 0, 0, sprite.width, sprite.height);
+  s.globalCompositeOperation = "source-in";          // paint the strokes in a colour
+  s.fillStyle = COLOURS[things.length % COLOURS.length];
+  s.fillRect(0, 0, sprite.width, sprite.height);
+  const name = kind.value;
+  const zone = ["airplane","helicopter"].includes(name) ? "air" : name === "sailboat" ? "water" : "road";
+  things.push({sprite, name, zone, x: Math.random() * 800, dir: 1, phase: Math.random() * 6,
+               speed: ({airplane:150, helicopter:70, sailboat:35, bicycle:60, train:110}[name] || 100),
+               height: 60 + Math.random() * 100});
+  if (things.length > 15) things.shift();
+  clearPad();
+};
+document.getElementById("undo").onclick = () => things.pop();
+document.getElementById("restart").onclick = () => { things.length = 0; clearPad(); };
+function place(t, time) {
+  const h = t.sprite.height;
+  if (t.zone === "air") return t.height + Math.sin(time * 2 + t.phase) * 12 - h / 2;
+  if (t.zone === "water") return 320 - h + Math.sin(time * 1.5 + t.phase) * 5;
+  return 408 - h + Math.abs(Math.sin(time * 9 + t.phase)) * -3;
+}
+world.onclick = e => {
+  const r = world.getBoundingClientRect();
+  const x = (e.clientX - r.left) * 1000 / r.width, y = (e.clientY - r.top) * 420 / r.height;
+  const hit = [...things].reverse().find(t =>
+    x >= t.x && x <= t.x + t.sprite.width && y >= t.y && y <= t.y + t.sprite.height);
+  if (hit) hit.dir *= -1;
+};
+let previous = 0;
+function frame(ms) {
+  const time = ms / 1000, step = Math.min(time - previous, 0.05); previous = time;
+  sky.fillStyle = "#bde0fe"; sky.fillRect(0, 0, 1000, 420);
+  sky.fillStyle = "#ffdd57"; sky.beginPath(); sky.arc(930, 60, 35, 0, 7); sky.fill();
+  sky.fillStyle = "#fff";
+  for (let i = 0; i < 4; i++) {
+    const x = (i * 290 + time * 12) % 1160 - 80, y = 50 + (i % 2) * 60;
+    for (const [dx, rad] of [[0, 24], [28, 32], [60, 22]]) { sky.beginPath(); sky.arc(x + dx, y, rad, 0, 7); sky.fill(); }
+  }
+  sky.fillStyle = "#48a9d6"; sky.fillRect(0, 290, 1000, 55);
+  sky.fillStyle = "#80b918"; sky.fillRect(0, 345, 1000, 20);
+  sky.fillStyle = "#555b6e"; sky.fillRect(0, 365, 1000, 55);
+  sky.fillStyle = "#fff";
+  for (let x = 0; x < 1000; x += 80) sky.fillRect(x, 391, 40, 4);
+  for (const t of things) {
+    const w = t.sprite.width;
+    t.x += t.speed * t.dir * step;
+    if (t.x > 1000) t.x = -w;
+    if (t.x < -w) t.x = 1000;
+    t.y = place(t, time);
+    sky.save();
+    sky.translate(t.x + w / 2, t.y);
+    sky.scale(t.dir, 1);
+    sky.drawImage(t.sprite, -w / 2, 0);
+    sky.restore();
+  }
+  if (!things.length) {
+    sky.fillStyle = "#1d3557"; sky.font = "bold 28px system-ui"; sky.textAlign = "center";
+    sky.fillText("Your world is empty. Draw something!", 500, 190);
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
